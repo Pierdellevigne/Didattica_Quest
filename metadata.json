@@ -1,0 +1,6 @@
+{
+  "name": "Malic Acid 3D Explorer",
+  "description": "Interactive XR Blocks 3D model of malic acid (2-hydroxybutanedioic acid, C4H6O5, 134.09 g/mol) with pickup manipulation and component-level inspection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
