@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import * as xb from 'xrblocks';
+import { ColocationManager, type PoseData } from './ColocationManager.ts';
 import { DEFAULT_BACKGROUND_CONFIG, UI_COLORS } from './constants.ts';
 import { BackgroundBackdrop } from './environment/BackgroundBackdrop.ts';
 import { AssemblyWorkbench } from './molecule/AssemblyWorkbench.ts';
 import { MoleculeAssembly } from './molecule/MoleculeAssembly.ts';
 import type {
   AppMode,
+  AssemblyPieceId,
   AssemblyStatusSnapshot,
   BackgroundConfig,
   BackgroundMode,
@@ -22,7 +24,6 @@ import { MoleculeControlCard } from './ui/MoleculeControlCard.ts';
 
 const EXPLORE_HINT =
   'Trascina la molecola o l’anello orbitale per spostare e ruotare · Pizzica/scorri per ingrandire · Tocca un atomo o legame per ispezionarlo';
-
 const ASSEMBLE_HINT =
   'Inizia da qualsiasi frammento: trascinalo su un nodo luminoso o selezionalo e clicca il nodo · Usa l’anello orbitale per ruotare il modello';
 
@@ -36,6 +37,11 @@ export class MalicAcidScene extends xb.Script {
   private tipsVisible = true;
   private backgroundConfig: BackgroundConfig = { ...DEFAULT_BACKGROUND_CONFIG };
   private backgroundPanelVisible = false;
+
+  private readonly worldAnchorGroup = new THREE.Group();
+  private readonly colocation: ColocationManager;
+  private isApplyingRemoteState = false;
+  private lastNetSyncTime = 0;
 
   private readonly backdrop: BackgroundBackdrop;
   private readonly assembly: MoleculeAssembly;
@@ -62,6 +68,27 @@ export class MalicAcidScene extends xb.Script {
     this.workbench = new AssemblyWorkbench({
       onStatusChange: (snapshot) => this.handleAssemblyStatus(snapshot),
       onHoverLabelChange: (label) => this.handleHoverChange(label),
+      onPieceDrag: (pieceId, phase, pos, quat) => {
+        if (!this.isApplyingRemoteState) {
+          this.colocation.sendAction('PIECE_DRAG', {
+            pieceId,
+            phase,
+            pos,
+            quat,
+          });
+        }
+      },
+      onPiecePlaced: (pieceId, placedIds) => {
+        if (!this.isApplyingRemoteState) {
+          this.colocation.sendStatePatch({ placedPieces: placedIds });
+          this.colocation.sendAction('PIECE_PLACED', { pieceId });
+        }
+      },
+      onScaffoldRotate: (quat) => {
+        if (!this.isApplyingRemoteState) {
+          this.colocation.sendAction('SCAFFOLD_ROT', { quat });
+        }
+      },
     });
     this.workbench.visible = false;
 
@@ -73,9 +100,25 @@ export class MalicAcidScene extends xb.Script {
       onChangeDragMode: (mode) => this.handleDragModeChange(mode),
       onSelectGroup: (groupId) => this.handleFocusGroup(groupId),
       onShowOverview: () => this.handleSelectTarget({ kind: 'overview' }),
-      onResetPose: () => this.assembly.resetPose(),
-      onRequestHint: () => this.workbench.triggerHint(),
-      onResetAssembly: () => this.workbench.resetAssembly(),
+      onResetPose: () => {
+        this.assembly.resetPose();
+        if (!this.isApplyingRemoteState) {
+          this.colocation.sendAction('RESET_POSE');
+        }
+      },
+      onRequestHint: () => {
+        this.workbench.triggerHint();
+        if (!this.isApplyingRemoteState) {
+          this.colocation.sendAction('HINT');
+        }
+      },
+      onResetAssembly: () => {
+        this.workbench.resetAssembly();
+        if (!this.isApplyingRemoteState) {
+          this.colocation.sendStatePatch({ placedPieces: [] });
+          this.colocation.sendAction('RESET_ASSEMBLY');
+        }
+      },
       onToggleTips: () => this.setTipsVisible(!this.tipsVisible),
       onChangeBackgroundMode: (mode) => this.handleBackgroundModeChange(mode),
       onToggleBackgroundPanel: () =>
@@ -93,8 +136,19 @@ export class MalicAcidScene extends xb.Script {
     this.inspectorCard = new InspectorCard({
       onShowOverview: () => this.handleSelectTarget({ kind: 'overview' }),
       onFocusGroup: (groupId) => this.handleFocusGroup(groupId),
-      onRequestHint: () => this.workbench.triggerHint(),
-      onResetAssembly: () => this.workbench.resetAssembly(),
+      onRequestHint: () => {
+        this.workbench.triggerHint();
+        if (!this.isApplyingRemoteState) {
+          this.colocation.sendAction('HINT');
+        }
+      },
+      onResetAssembly: () => {
+        this.workbench.resetAssembly();
+        if (!this.isApplyingRemoteState) {
+          this.colocation.sendStatePatch({ placedPieces: [] });
+          this.colocation.sendAction('RESET_ASSEMBLY');
+        }
+      },
       onSwitchToExplore: () => this.handleAppModeChange('explore'),
     });
 
@@ -108,6 +162,51 @@ export class MalicAcidScene extends xb.Script {
         textAlign: 'left',
         color: UI_COLORS.textSecondary,
       },
+    });
+
+    const hostButton = new xb.UIButton({
+      label: 'Host',
+      style: {
+        paddingLeft: 10,
+        paddingRight: 10,
+        height: 34,
+        borderRadius: 17,
+        justifyContent: 'center',
+        alignItems: 'center',
+        flexShrink: 0,
+        backgroundColor: '#059669',
+      },
+      onClick: () => this.colocation.startAsHost(),
+    });
+
+    const joinButton = new xb.UIButton({
+      label: 'Entra',
+      style: {
+        paddingLeft: 10,
+        paddingRight: 10,
+        height: 34,
+        borderRadius: 17,
+        justifyContent: 'center',
+        alignItems: 'center',
+        flexShrink: 0,
+        backgroundColor: '#2563eb',
+      },
+      onClick: () => this.colocation.joinRoom(),
+    });
+
+    const alignButton = new xb.UIButton({
+      label: 'Allinea',
+      style: {
+        paddingLeft: 10,
+        paddingRight: 10,
+        height: 34,
+        borderRadius: 17,
+        justifyContent: 'center',
+        alignItems: 'center',
+        flexShrink: 0,
+        backgroundColor: '#d97706',
+      },
+      onClick: () => this.calibrateRoomAnchor(),
     });
 
     const closeTipsButton = new xb.UIButton({
@@ -129,23 +228,29 @@ export class MalicAcidScene extends xb.Script {
     });
 
     this.tipsCard = new xb.UICard({
-      size: { width: 0.72, height: 'auto' },
+      size: { width: 0.98, height: 'auto' },
       manipulation: true,
       edge: true,
       style: {
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 12,
+        gap: 8,
         padding: 12,
       },
-      children: [this.hintText, closeTipsButton],
+      children: [
+        this.hintText,
+        hostButton,
+        joinButton,
+        alignButton,
+        closeTipsButton,
+      ],
     });
     this.tipsCard.name = 'Suggerimenti di Movimento';
     this.tipsCard.position.set(0, 1.77, -0.96);
     this.tipsCard.rotation.x = 0.14;
 
-    this.add(
-      this.backdrop,
+    this.worldAnchorGroup.name = 'ColocationWorldAnchor';
+    this.worldAnchorGroup.add(
       this.assembly,
       this.workbench,
       this.controlCard,
@@ -153,6 +258,17 @@ export class MalicAcidScene extends xb.Script {
       this.inspectorCard,
       this.tipsCard,
     );
+
+    this.add(this.backdrop, this.worldAnchorGroup);
+
+    this.colocation = new ColocationManager(this.worldAnchorGroup, {
+      onRemoteStatePatch: (patch) => this.applyRemotePatch(patch),
+      onRemoteAction: (action, payload) =>
+        this.applyRemoteAction(action, payload),
+      onStatusChange: (status) => {
+        this.hintText.text = status;
+      },
+    });
   }
 
   override init(): void {
@@ -188,6 +304,109 @@ export class MalicAcidScene extends xb.Script {
     scene.environment = this.envRenderTarget.texture;
     room.dispose();
     pmrem.dispose();
+  }
+
+  private calibrateRoomAnchor(): void {
+    const camera = xb.core.camera;
+    if (!camera) return;
+
+    const forward = new THREE.Vector3(0, 0, -0.65).applyQuaternion(
+      camera.quaternion,
+    );
+    forward.y = -0.35;
+    const anchorPos = camera.position.clone().add(forward);
+
+    const euler = new THREE.Euler().setFromQuaternion(
+      camera.quaternion,
+      'YXZ',
+    );
+    this.colocation.calibrateOrigin(anchorPos, euler.y);
+    this.hintText.text = 'Spazio allineato al punto fisico nella stanza!';
+  }
+
+  override update(): void {
+    const now = performance.now();
+    if (now - this.lastNetSyncTime > 50) {
+      this.lastNetSyncTime = now;
+
+      const camera = xb.core.camera;
+      if (camera) {
+        this.colocation.sendHeadPose(camera.position, camera.quaternion);
+      }
+
+      if (this.appMode === 'explore' && !this.isApplyingRemoteState) {
+        this.colocation.sendStatePatch({
+          moleculePose: {
+            pos: this.assembly.position.toArray(),
+            quat: this.assembly.quaternion.toArray(),
+            scale: this.assembly.scale.toArray(),
+          },
+        });
+      }
+    }
+  }
+
+  private applyRemotePatch(patch: Record<string, unknown>): void {
+    this.isApplyingRemoteState = true;
+    try {
+      if (patch.appMode && patch.appMode !== this.appMode) {
+        this.handleAppModeChange(patch.appMode as AppMode);
+      }
+      if (patch.viewMode && patch.viewMode !== this.viewMode) {
+        this.handleViewModeChange(patch.viewMode as ViewMode);
+      }
+      if (patch.enantiomer && patch.enantiomer !== this.enantiomer) {
+        this.handleEnantiomerChange(patch.enantiomer as Enantiomer);
+      }
+      if (patch.dragMode && patch.dragMode !== this.dragMode) {
+        this.handleDragModeChange(patch.dragMode as DragMode);
+      }
+      if (patch.inspectionTarget) {
+        this.handleSelectTarget(patch.inspectionTarget as InspectionTarget);
+      }
+      if (patch.moleculePose) {
+        const p = patch.moleculePose as PoseData;
+        this.assembly.position.fromArray(p.pos);
+        this.assembly.quaternion.fromArray(p.quat);
+        if (p.scale) this.assembly.scale.fromArray(p.scale);
+      }
+      if (Array.isArray(patch.placedPieces)) {
+        this.workbench.applyRemotePlacedList(
+          patch.placedPieces as AssemblyPieceId[],
+        );
+      }
+    } finally {
+      this.isApplyingRemoteState = false;
+    }
+  }
+
+  private applyRemoteAction(action: string, payload?: unknown): void {
+    this.isApplyingRemoteState = true;
+    try {
+      const data = payload as Record<string, unknown> | undefined;
+      if (action === 'RESET_POSE') {
+        this.assembly.resetPose();
+      } else if (action === 'RESET_ASSEMBLY') {
+        this.workbench.resetAssembly();
+      } else if (action === 'HINT') {
+        this.workbench.triggerHint();
+      } else if (action === 'PIECE_DRAG' && data) {
+        this.workbench.applyRemotePieceDrag(
+          data.pieceId as AssemblyPieceId,
+          data.phase as 'start' | 'update' | 'end',
+          data.pos as [number, number, number],
+          data.quat as [number, number, number, number],
+        );
+      } else if (action === 'PIECE_PLACED' && data) {
+        this.workbench.applyRemotePiecePlaced(data.pieceId as AssemblyPieceId);
+      } else if (action === 'SCAFFOLD_ROT' && data) {
+        this.workbench.applyRemoteScaffoldRotation(
+          data.quat as [number, number, number, number],
+        );
+      }
+    } finally {
+      this.isApplyingRemoteState = false;
+    }
   }
 
   private setTipsVisible(visible: boolean): void {
@@ -235,11 +454,17 @@ export class MalicAcidScene extends xb.Script {
     this.assembly.visible = mode === 'explore';
     this.workbench.visible = mode === 'assemble';
     this.hintText.text = mode === 'explore' ? EXPLORE_HINT : ASSEMBLE_HINT;
+    if (!this.isApplyingRemoteState) {
+      this.colocation.sendStatePatch({ appMode: mode });
+    }
     this.syncAll();
   }
 
   private handleSelectTarget(target: InspectionTarget): void {
     this.inspectionTarget = target;
+    if (!this.isApplyingRemoteState) {
+      this.colocation.sendStatePatch({ inspectionTarget: target });
+    }
     this.syncAll();
   }
 
@@ -256,6 +481,9 @@ export class MalicAcidScene extends xb.Script {
   private handleViewModeChange(mode: ViewMode): void {
     this.viewMode = mode;
     this.assembly.setViewMode(mode);
+    if (!this.isApplyingRemoteState) {
+      this.colocation.sendStatePatch({ viewMode: mode });
+    }
     this.syncAll();
   }
 
@@ -263,17 +491,28 @@ export class MalicAcidScene extends xb.Script {
     this.enantiomer = enantiomer;
     this.assembly.setEnantiomer(enantiomer);
     this.workbench.setEnantiomer(enantiomer);
+    if (!this.isApplyingRemoteState) {
+      this.colocation.sendStatePatch({ enantiomer });
+    }
     this.syncAll();
   }
 
   private handleDragModeChange(mode: DragMode): void {
     this.dragMode = mode;
     this.assembly.setDragMode(mode);
+    if (!this.isApplyingRemoteState) {
+      this.colocation.sendStatePatch({ dragMode: mode });
+    }
     this.syncAll();
   }
 
   private handleFocusGroup(groupId: FunctionalGroupId): void {
     this.inspectionTarget = { kind: 'group', groupId };
+    if (!this.isApplyingRemoteState) {
+      this.colocation.sendStatePatch({
+        inspectionTarget: this.inspectionTarget,
+      });
+    }
     this.syncAll();
   }
 
@@ -309,6 +548,7 @@ export class MalicAcidScene extends xb.Script {
   }
 
   override dispose(): void {
+    this.colocation.cleanup();
     const scene = xb.core.scene;
     if (
       scene &&

@@ -28,6 +28,14 @@ import { AssemblySocket, type SocketVisualState } from './AssemblySocket.ts';
 export interface AssemblyWorkbenchCallbacks {
   onStatusChange: (snapshot: AssemblyStatusSnapshot) => void;
   onHoverLabelChange: (label: string | null) => void;
+  onPieceDrag?: (
+    pieceId: AssemblyPieceId,
+    phase: 'start' | 'update' | 'end',
+    pos: [number, number, number],
+    quat: [number, number, number, number],
+  ) => void;
+  onPiecePlaced?: (pieceId: AssemblyPieceId, placedIds: AssemblyPieceId[]) => void;
+  onScaffoldRotate?: (quat: [number, number, number, number]) => void;
 }
 
 const SNAP_PREVIEW_DISTANCE = 0.135;
@@ -36,7 +44,6 @@ const UP_AXIS = new THREE.Vector3(0, 1, 0);
 
 export class AssemblyWorkbench extends xb.Script {
   private readonly callbacks: AssemblyWorkbenchCallbacks;
-
   private readonly sharedSphereGeo = new THREE.SphereGeometry(1, 28, 20);
   private readonly sharedCylinderGeo = new THREE.CylinderGeometry(1, 1, 1, 18);
   private readonly sharedRingGeo = new THREE.TorusGeometry(1, 0.085, 12, 44);
@@ -49,7 +56,6 @@ export class AssemblyWorkbench extends xb.Script {
   private readonly orbitalRingGeo = new THREE.TorusGeometry(0.22, 0.004, 12, 72);
   private readonly orbitalHitGeo = new THREE.TorusGeometry(0.22, 0.026, 8, 36);
   private readonly tickGeo = new THREE.BoxGeometry(0.011, 0.003, 0.004);
-
   private readonly orbitalRingMat = new THREE.MeshBasicMaterial({
     color: HIGHLIGHT_COLORS.ringIdle,
     transparent: true,
@@ -84,6 +90,7 @@ export class AssemblyWorkbench extends xb.Script {
   private hoveredSocketId: AssemblyPieceId | null = null;
   private nearSocketId: AssemblyPieceId | null = null;
   private isRotatingScaffold = false;
+  private isApplyingRemote = false;
 
   private attempts = 0;
   private mistakes = 0;
@@ -92,7 +99,6 @@ export class AssemblyWorkbench extends xb.Script {
     'Inizia da qualsiasi componente! Trascinalo su un nodo dello scheletro oppure selezionalo e tocca il sito. Trascina l’anello orbitale per ruotare il modello.';
   private feedbackTone: FeedbackTone = 'info';
 
-  // Scratch vectors
   private readonly tmpA = new THREE.Vector3();
   private readonly tmpB = new THREE.Vector3();
   private readonly tmpDelta = new THREE.Vector3();
@@ -152,7 +158,6 @@ export class AssemblyWorkbench extends xb.Script {
 
   private buildWorkbench(): void {
     for (const spec of ASSEMBLY_PIECES) {
-      // 1. Draggable / selectable fragment piece
       const piece = new AssemblyPiece(
         spec,
         this.sharedSphereGeo,
@@ -174,7 +179,6 @@ export class AssemblyWorkbench extends xb.Script {
       this.pieces.set(spec.id, piece);
       this.add(piece);
 
-      // 2. Tray pedestal under resting piece
       const pedMat = new THREE.MeshBasicMaterial({
         color: 0x38bdf8,
         transparent: true,
@@ -189,7 +193,6 @@ export class AssemblyWorkbench extends xb.Script {
         .add(new THREE.Vector3(0, -0.055, 0));
       this.add(pedestal);
 
-      // 3. Target socket on central rotatable scaffold
       const socket = new AssemblySocket(
         spec,
         this.sharedSphereGeo,
@@ -211,7 +214,6 @@ export class AssemblyWorkbench extends xb.Script {
       this.scaffoldGroup.add(socket);
     }
 
-    // 4. Bridge covalent bonds & guide links (visible whenever both endpoints connect)
     for (const bridge of BRIDGE_BONDS) {
       const bondMat = new THREE.MeshPhysicalMaterial({
         color: BOND_COLOR,
@@ -274,6 +276,7 @@ export class AssemblyWorkbench extends xb.Script {
 
       const radius =
         BOND_RADII_ANGSTROM['ball-and-stick'].single * ANGSTROM_TO_METER;
+
       const bondMesh = this.connectorBonds.get(bridge.bondId);
       if (bondMesh) {
         bondMesh.position.copy(this.tmpMid);
@@ -295,8 +298,10 @@ export class AssemblyWorkbench extends xb.Script {
       const connected =
         this.placedIds.has(bridge.pieceA) &&
         this.placedIds.has(bridge.pieceB);
+
       const bondMesh = this.connectorBonds.get(bridge.bondId);
       const previewMesh = this.previewLinks.get(bridge.bondId);
+
       if (bondMesh) {
         const newlyFormed = connected && !bondMesh.visible;
         bondMesh.visible = connected;
@@ -318,6 +323,54 @@ export class AssemblyWorkbench extends xb.Script {
     this.syncScaffoldBondTransforms();
   }
 
+  applyRemotePieceDrag(
+    pieceId: AssemblyPieceId,
+    phase: 'start' | 'update' | 'end',
+    pos: [number, number, number],
+    quat: [number, number, number, number],
+  ): void {
+    if (this.placedIds.has(pieceId)) return;
+    const piece = this.pieces.get(pieceId);
+    if (!piece) return;
+
+    if (phase === 'end') {
+      if (!this.placedIds.has(pieceId)) {
+        piece.resetToTray(false);
+      }
+      return;
+    }
+
+    piece.position.fromArray(pos);
+    piece.quaternion.fromArray(quat);
+  }
+
+  applyRemotePiecePlaced(pieceId: AssemblyPieceId): void {
+    if (this.placedIds.has(pieceId)) return;
+    this.isApplyingRemote = true;
+    try {
+      this.tryPlacePieceAtSocket(pieceId, pieceId);
+    } finally {
+      this.isApplyingRemote = false;
+    }
+  }
+
+  applyRemotePlacedList(ids: AssemblyPieceId[]): void {
+    this.isApplyingRemote = true;
+    try {
+      for (const id of ids) {
+        if (!this.placedIds.has(id)) {
+          this.tryPlacePieceAtSocket(id, id);
+        }
+      }
+    } finally {
+      this.isApplyingRemote = false;
+    }
+  }
+
+  applyRemoteScaffoldRotation(quat: [number, number, number, number]): void {
+    this.scaffoldGroup.quaternion.fromArray(quat);
+  }
+
   private handlePieceSelected(pieceId: AssemblyPieceId): void {
     if (this.placedIds.has(pieceId)) return;
     this.selectedPieceId = pieceId;
@@ -334,7 +387,6 @@ export class AssemblyWorkbench extends xb.Script {
 
   private handleSocketClicked(socketId: AssemblyPieceId): void {
     if (this.placedIds.has(socketId)) return;
-
     if (!this.selectedPieceId) {
       const targetSpec = ASSEMBLY_PIECES_BY_ID.get(socketId);
       this.feedbackTitle = 'Seleziona un componente';
@@ -345,7 +397,6 @@ export class AssemblyWorkbench extends xb.Script {
       this.emitStatus();
       return;
     }
-
     this.tryPlacePieceAtSocket(this.selectedPieceId, socketId);
   }
 
@@ -354,6 +405,7 @@ export class AssemblyWorkbench extends xb.Script {
     event: xb.ManipulationEvent,
   ): void {
     if (this.placedIds.has(pieceId)) return;
+    const piece = this.pieces.get(pieceId);
 
     if (event.phase === 'start') {
       this.draggingPieceId = pieceId;
@@ -364,6 +416,14 @@ export class AssemblyWorkbench extends xb.Script {
         this.feedbackMessage =
           'Avvicina il componente al sito di aggancio corrispondente sullo scheletro centrale.';
         this.feedbackTone = 'info';
+      }
+      if (piece && !this.isApplyingRemote) {
+        this.callbacks.onPieceDrag?.(
+          pieceId,
+          'start',
+          piece.position.toArray(),
+          piece.quaternion.toArray(),
+        );
       }
       this.syncPieceHighlights();
       this.refreshSockets();
@@ -380,6 +440,14 @@ export class AssemblyWorkbench extends xb.Script {
         this.nearSocketId = closest;
         this.refreshSockets();
       }
+      if (piece && !this.isApplyingRemote) {
+        this.callbacks.onPieceDrag?.(
+          pieceId,
+          'update',
+          piece.position.toArray(),
+          piece.quaternion.toArray(),
+        );
+      }
       return;
     }
 
@@ -390,6 +458,14 @@ export class AssemblyWorkbench extends xb.Script {
     if (snapTarget) {
       this.tryPlacePieceAtSocket(pieceId, snapTarget);
     } else {
+      if (piece && !this.isApplyingRemote) {
+        this.callbacks.onPieceDrag?.(
+          pieceId,
+          'end',
+          piece.position.toArray(),
+          piece.quaternion.toArray(),
+        );
+      }
       const spec = ASSEMBLY_PIECES_BY_ID.get(pieceId);
       this.feedbackTitle = 'Rilasciato fuori sito';
       this.feedbackMessage = spec
@@ -405,6 +481,11 @@ export class AssemblyWorkbench extends xb.Script {
     if (event.owner === this.scaffoldGroup) {
       this.isRotatingScaffold =
         event.phase === 'start' || event.phase === 'update';
+      if (this.isRotatingScaffold && !this.isApplyingRemote) {
+        this.callbacks.onScaffoldRotate?.(
+          this.scaffoldGroup.quaternion.toArray(),
+        );
+      }
     }
   }
 
@@ -440,7 +521,6 @@ export class AssemblyWorkbench extends xb.Script {
     if (!draggedSpec || !targetSpec) return;
 
     this.attempts += 1;
-
     if (pieceId !== socketId) {
       this.mistakes += 1;
       this.feedbackTitle = 'Sito di legame errato';
@@ -452,7 +532,6 @@ export class AssemblyWorkbench extends xb.Script {
       return;
     }
 
-    // Placement accepted! Reparent into scaffoldGroup so the user can rotate the model while building.
     this.placedIds.add(pieceId);
     const piece = this.pieces.get(pieceId);
     if (piece) {
@@ -462,8 +541,11 @@ export class AssemblyWorkbench extends xb.Script {
       piece.setPlaced(true);
     }
 
-    this.syncBridgeBonds();
+    if (!this.isApplyingRemote) {
+      this.callbacks.onPiecePlaced?.(pieceId, Array.from(this.placedIds));
+    }
 
+    this.syncBridgeBonds();
     this.selectedPieceId = null;
     if (this.hintedPieceId === pieceId) {
       this.hintedPieceId = null;
@@ -513,7 +595,6 @@ export class AssemblyWorkbench extends xb.Script {
     this.feedbackTitle = `Suggerimento: ${spec.shortLabel}`;
     this.feedbackMessage = spec.stepGuidance;
     this.feedbackTone = 'warning';
-
     this.syncPieceHighlights();
     this.refreshSockets();
     this.emitStatus();
@@ -540,12 +621,10 @@ export class AssemblyWorkbench extends xb.Script {
 
     this.scaffoldGroup.rotation.copy(ASSEMBLY_SCAFFOLD_ROT);
     this.syncBridgeBonds();
-
     this.feedbackTitle = 'Assemblaggio azzerato';
     this.feedbackMessage =
       'Puoi iniziare da qualsiasi componente sullo scheletro e ruotare il modello dall’anello orbitale.';
     this.feedbackTone = 'info';
-
     this.syncPieceHighlights();
     this.refreshSockets();
     this.emitStatus();
@@ -562,7 +641,6 @@ export class AssemblyWorkbench extends xb.Script {
 
   private refreshSockets(): void {
     const activePiece = this.draggingPieceId ?? this.selectedPieceId;
-
     for (const [socketId, socket] of this.sockets) {
       if (this.placedIds.has(socketId)) {
         socket.setVisualState('placed');
@@ -573,14 +651,12 @@ export class AssemblyWorkbench extends xb.Script {
       if (this.hintedPieceId === socketId) {
         state = 'hinted';
       }
-
       if (
         activePiece &&
         (this.nearSocketId === socketId || this.hoveredSocketId === socketId)
       ) {
         state = activePiece === socketId ? 'hover-valid' : 'hover-invalid';
       }
-
       socket.setVisualState(state);
     }
   }
@@ -589,7 +665,6 @@ export class AssemblyWorkbench extends xb.Script {
     const nextId = pickNextRecommendedPiece(this.placedIds);
     const nextSpec = nextId ? ASSEMBLY_PIECES_BY_ID.get(nextId) : null;
     const completed = this.placedIds.size === ASSEMBLY_PIECES.length;
-
     const guidanceText = completed
       ? 'Assemblaggio completato! Puoi continuare a ruotare la molecola o passare a Esplora per ispezionare atomi e legami.'
       : this.placedIds.size === 0
@@ -614,7 +689,6 @@ export class AssemblyWorkbench extends xb.Script {
 
   override update(): void {
     const dt = Math.min(xb.getDeltaTime(), 0.05);
-
     const targetRingOpacity = this.isRotatingScaffold ? 0.92 : 0.45;
     this.orbitalRingMat.opacity = THREE.MathUtils.damp(
       this.orbitalRingMat.opacity,
